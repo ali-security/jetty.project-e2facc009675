@@ -1,0 +1,179 @@
+name: seal-build
+
+# Upstream Jetty 9.3.x has no GitHub Actions CI (it builds on Jenkins, see
+# Jenkinsfile: JDK 8 + Maven 3, `mvn -B clean install`). This workflow builds
+# the jetty-security module (main jar + -config jar) and runs its full test
+# suite, plus the authentication tests of jetty-client (DigestAuthentication)
+# and tests/test-integration (DigestPostTest) that exercise the same code paths.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire test selector(s) (empty = full suite)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_OPTS: "-Xms256m -Xmx1024m -Djava.awt.headless=true"
+      # Lint / static-analysis / licence-header / enforcer / doc gates are not tests.
+      MVN_ARGS: >-
+        -B -V -e
+        -Dpmd.skip=true
+        -Dlicense.skip=true
+        -Denforcer.skip=true
+        -Dfindbugs.skip=true
+        -Dcheckstyle.skip=true
+        -Dclirr.skip=true
+        -Dmaven.javadoc.skip=true
+        -Dmaven.source.skip=true
+        -Dgpg.skip=true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain downloads (Zulu JDK, Maven)
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-dl
+          key: seal-jetty-toolchain-zulu8u172-maven394
+
+      - name: Set up current JDK 8 (source of an up-to-date cacerts)
+        id: modern-jdk8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Install Zulu JDK 8u172
+        # The release-era JDK: the root pom selects alpn.version by java.version
+        # (1.8.0_172 profile), and jetty-client's parameterized HTTPS tests time
+        # out on modern 8u JSSE.
+        run: |
+          set -euo pipefail
+          mkdir -p ~/seal-dl
+          TGZ=~/seal-dl/zulu8.30.0.1-ca-jdk8.0.172-linux_x64.tar.gz
+          [ -f "$TGZ" ] || curl -fsSL -o "$TGZ" https://cdn.azul.com/zulu/bin/zulu8.30.0.1-ca-jdk8.0.172-linux_x64.tar.gz
+          tar -xzf "$TGZ" -C "$RUNNER_TEMP"
+          JDK="$RUNNER_TEMP/zulu8.30.0.1-jdk8.0.172-linux_x64"
+          # 2018 cacerts cannot validate today's Maven Central / jenkins-ci chains.
+          cp "${{ steps.modern-jdk8.outputs.path }}/jre/lib/security/cacerts" "$JDK/jre/lib/security/cacerts"
+          echo "JAVA_HOME=$JDK" >> "$GITHUB_ENV"
+          echo "$JDK/bin" >> "$GITHUB_PATH"
+
+      - name: Install Maven 3.9.4
+        run: |
+          set -euo pipefail
+          TGZ=~/seal-dl/apache-maven-3.9.4-bin.tar.gz
+          [ -f "$TGZ" ] || curl -fsSL -o "$TGZ" \
+            https://archive.apache.org/dist/maven/maven-3/3.9.4/binaries/apache-maven-3.9.4-bin.tar.gz
+          tar -xzf "$TGZ" -C "$RUNNER_TEMP"
+          MVN_HOME="$RUNNER_TEMP/apache-maven-3.9.4"
+          # jetty-version-maven-plugin's parent chain lives on repo.jenkins-ci.org;
+          # reach it over https (Maven 3.8+ blocks plain-http repositories).
+          cat > "$MVN_HOME/conf/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-https</id>
+                <mirrorOf>*,!jenkins-ci</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+            <profiles>
+              <profile>
+                <id>jenkins-ci</id>
+                <repositories>
+                  <repository>
+                    <id>jenkins-ci</id>
+                    <url>https://repo.jenkins-ci.org/public/</url>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </repository>
+                </repositories>
+                <pluginRepositories>
+                  <pluginRepository>
+                    <id>jenkins-ci</id>
+                    <url>https://repo.jenkins-ci.org/public/</url>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </pluginRepository>
+                </pluginRepositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>jenkins-ci</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+          echo "$MVN_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Pre-seed jetty-distribution demo-base keystore
+        # jetty-server's ssl.mod downloads etc/keystore from the eclipse/jetty.project
+        # *master* branch while jetty-distribution sets up demo-base; that path no
+        # longer exists on master (404). start.jar skips the download when the file
+        # is already present, so place the in-tree copy of the same keystore there.
+        run: |
+          mkdir -p jetty-distribution/target/distribution/demo-base/etc
+          cp jetty-server/src/test/config/etc/keystore jetty-distribution/target/distribution/demo-base/etc/keystore
+
+      - name: Build dependencies (no tests)
+        # tests/test-integration depends on jetty-distribution, which copies these
+        # test webapps with maven-dependency-plugin:copy (not declared as
+        # dependencies, so -am alone does not build them).
+        run: >-
+          mvn $MVN_ARGS install -am -DskipTests
+          -pl jetty-security,jetty-client,tests/test-webapps/test-mock-resources,tests/test-webapps/test-jaas-webapp,tests/test-webapps/test-jndi-webapp,tests/test-webapps/test-servlet-spec/test-spec-webapp,tests/test-integration
+
+      - name: Build and test jetty-security, jetty-client and test-integration auth tests
+        run: |
+          set -euo pipefail
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            mvn $MVN_ARGS install -pl jetty-security,jetty-client,tests/test-integration -DfailIfNoTests=false "-Dtest=${FILTER// /,}"
+          else
+            # Full jetty-security suite (produces the released jars).
+            mvn $MVN_ARGS install -pl jetty-security
+            # jetty-client authentication tests (DigestAuthentication).
+            mvn $MVN_ARGS test -pl jetty-client -Dtest=HttpClientAuthenticationTest,HttpAuthenticationStoreTest
+            # Server-side digest authentication end to end.
+            mvn $MVN_ARGS test -pl tests/test-integration -Dtest=DigestPostTest
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for mod in ("jetty-security", "jetty-client", "tests/test-integration"):
+              for f in sorted(glob.glob(f"{mod}/target/surefire-reports/TEST-*.xml")):
+                  r = ET.parse(f).getroot()
+                  t = fa = e = s = 0
+                  for tc in r.iter("testcase"):
+                      t += 1
+                      if tc.find("failure") is not None: fa += 1
+                      elif tc.find("error") is not None: e += 1
+                      elif tc.find("skipped") is not None:
+                          s += 1
+                          sk = tc.find("skipped")
+                          skipped.append(f"SKIPPED {tc.get('classname')}#{tc.get('name')}: {sk.get('message') or '(no message)'}")
+                  tot += t; fail += fa; err += e; skip += s
+                  print(f"[{mod}] {r.get('name')}: tests={t} failures={fa} errors={e} skipped={s}")
+          for line in skipped:
+              print(line)
+          print(f"TOTAL tests run: {tot}, passed: {tot - fail - err - skip}, failures: {fail}, errors: {err}, skipped: {skip}")
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-security-jars
+          path: |
+            jetty-security/target/jetty-security-*.jar
+            !jetty-security/target/jetty-security-*-sources.jar
+            !jetty-security/target/jetty-security-*-javadoc.jar
+            !jetty-security/target/jetty-security-*-tests.jar
+          if-no-files-found: error
